@@ -36,10 +36,10 @@ THERMOSTAT_RESPONSE = {
 
 
 @pytest.mark.parametrize(
-    "read_statuses",
+    ("read_statuses", "expected_requests"),
     [
-        pytest.param([200, 503, 401, 200], id="outage-then-expired-session"),
-        pytest.param([200, 401, 401, 200], id="renewed-session-rejected"),
+        pytest.param([200, 503, 401, 200], 6, id="outage-then-expired-session"),
+        pytest.param([200, 401, 401, 200], 7, id="renewed-session-rejected"),
     ],
 )
 async def test_network_and_session_recovery(
@@ -48,6 +48,7 @@ async def test_network_and_session_recovery(
     aioclient_mock: AiohttpClientMocker,
     freezer: FrozenDateTimeFactory,
     read_statuses: list[int],
+    expected_requests: int,
 ) -> None:
     """Polling continues after an outage or rejection of a freshly renewed session."""
     statuses = iter(read_statuses)
@@ -80,7 +81,7 @@ async def test_network_and_session_recovery(
     await hass.async_block_till_done()
     assert hass.states.get("climate.bathroom").state == "heat"
     assert len(hass.config_entries.async_entries("schluter")) == 1
-    assert aioclient_mock.call_count == 7
+    assert aioclient_mock.call_count == expected_requests
 
 
 async def test_startup_repeated_session_rejection_recovers(
@@ -90,7 +91,7 @@ async def test_startup_repeated_session_rejection_recovers(
     freezer: FrozenDateTimeFactory,
 ) -> None:
     """Repeated 401s after successful logins keep setup retrying until reads work."""
-    statuses = iter([401, 401, 401, 401, 200])
+    statuses = iter([401, 401, 200])
 
     async def respond(method: str, url: str, body: dict) -> AiohttpClientMockResponse:
         return AiohttpClientMockResponse(
@@ -108,14 +109,14 @@ async def test_startup_repeated_session_rejection_recovers(
     assert not await hass.config_entries.async_setup(config_entry.entry_id)
     assert config_entry.state is ConfigEntryState.SETUP_RETRY
     assert not hass.config_entries.flow.async_progress()
-    assert aioclient_mock.call_count == 4
+    assert aioclient_mock.call_count == 2
 
     freezer.tick(timedelta(minutes=5))
     async_fire_time_changed(hass, dt_util.utcnow())
     await hass.async_block_till_done(wait_background_tasks=True)
     assert config_entry.state is ConfigEntryState.SETUP_RETRY
     assert not hass.config_entries.flow.async_progress()
-    assert aioclient_mock.call_count == 8
+    assert aioclient_mock.call_count == 4
 
     freezer.tick(timedelta(minutes=5))
     async_fire_time_changed(hass, dt_util.utcnow())
@@ -124,4 +125,4 @@ async def test_startup_repeated_session_rejection_recovers(
     assert hass.states.get("climate.bathroom").state == "heat"
     assert not hass.config_entries.flow.async_progress()
     assert len(hass.config_entries.async_entries("schluter")) == 1
-    assert aioclient_mock.call_count == 10
+    assert aioclient_mock.call_count == 6

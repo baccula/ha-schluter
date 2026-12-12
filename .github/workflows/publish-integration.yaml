@@ -25,15 +25,16 @@ jobs:
           VALIDATION_RUN_ID: ${{ inputs.validation_run_id }}
         run: |
           [[ "$VALIDATION_RUN_ID" =~ ^[0-9]+$ ]]
-          gh run view "$VALIDATION_RUN_ID" --repo "$GITHUB_REPOSITORY" --json conclusion,headSha,workflowName > validation.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$VALIDATION_RUN_ID" > validation.json
           python3 - <<'PY'
           import json
           import os
           from pathlib import Path
           run = json.loads(Path("validation.json").read_text())
           assert run["conclusion"] == "success", "Validation did not succeed"
-          assert run["headSha"] == os.environ["GITHUB_SHA"], "Validation is for another commit"
-          assert run["workflowName"] == "Validate release candidate", "Unexpected workflow"
+          assert run["head_sha"] == os.environ["GITHUB_SHA"], "Validation is for another commit"
+          assert run["path"] == ".github/workflows/ci.yaml", "Unexpected workflow"
+          assert run["head_branch"] == "main" and run["event"] == "push"
           PY
           gh run download "$VALIDATION_RUN_ID" --repo "$GITHUB_REPOSITORY" --name schluter-release-candidate --dir dist
       - name: Verify archive and prepare checksums and release notes
@@ -41,6 +42,7 @@ jobs:
           python3 - <<'PY'
           import hashlib
           import json
+          import os
           import re
           from pathlib import Path
           from zipfile import ZipFile
@@ -49,12 +51,19 @@ jobs:
               assert package.testzip() is None, "Corrupt archive"
               manifest = json.loads(package.read("manifest.json"))
               assert manifest["domain"] == "schluter"
-              assert manifest["version"] == "0.1.0rc2"
+              version = manifest["version"]
+              assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+rc[0-9]+", version)
+              source = Path("custom_components/schluter")
+              files = {p.relative_to(source).as_posix(): p for p in source.rglob("*") if p.is_file()}
+              assert sorted(package.namelist()) == sorted(files), "Unexpected file list"
+              for name, path in files.items():
+                  assert package.read(name) == path.read_bytes(), f"Source mismatch: {name}"
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"VERSION={version}", file=env)
           digest = hashlib.sha256(archive.read_bytes()).hexdigest()
           Path("dist/SHA256SUMS").write_text(f"{digest}  schluter.zip\n")
-          notes = Path("docs/release-notes-0.1.0rc2.md").read_text()
-          notes = notes.replace("Attach `dist/schluter.zip` to the prerelease.", "Download `schluter.zip` below or install through a Marketplace custom repository.")
-          notes = re.sub(r"`[0-9a-f]{64}`", f"`{digest}`", notes)
+          notes = Path(f"docs/release-notes-{version}.md").read_text()
+          notes += f"\nSHA-256 for `schluter.zip` is `{digest}`.\n"
           notes += "\nInstallation and migration: https://github.com/baccula/ha-schluter#install-through-marketplace\n"
           Path("release-notes.md").write_text(notes)
           print(f"Verified release archive SHA256: {digest}")
@@ -63,7 +72,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v0.1.0rc2 dist/schluter.zip dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Schluter 0.1.0rc2" --notes-file release-notes.md --prerelease
+          gh release create "v$VERSION" dist/schluter.zip dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Schluter $VERSION" --notes-file release-notes.md --prerelease
   marketplace:
     needs: publish
     runs-on: ubuntu-latest

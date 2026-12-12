@@ -127,7 +127,6 @@ async def test_session_age_refresh(client, responses):
 async def test_repeated_session_rejection_is_retryable(client, responses):
     responses.post(AUTH, payload=LOGIN, repeat=True)
     responses.get(READ, status=401)
-    responses.get(READ, status=401)
     responses.get(READ, payload=DATA)
     with pytest.raises(CommunicationError, match="renewed session"):
         await client.async_get_thermostats()
@@ -138,7 +137,7 @@ async def test_repeated_session_rejection_is_retryable(client, responses):
     "error", [TimeoutError(), aiohttp.ClientConnectionError("secret-session")]
 )
 async def test_connection_failure_recovers(client, responses, error):
-    responses.post(AUTH, payload=LOGIN, repeat=True)
+    responses.post(AUTH, payload=LOGIN)
     responses.get(READ, exception=error)
     responses.get(READ, payload=DATA)
     with pytest.raises(CommunicationError) as caught:
@@ -150,7 +149,7 @@ async def test_connection_failure_recovers(client, responses, error):
 
 @pytest.mark.parametrize("status", [302, 500, 502, 503])
 async def test_server_failure_recovers(client, responses, status):
-    responses.post(AUTH, payload=LOGIN, repeat=True)
+    responses.post(AUTH, payload=LOGIN)
     responses.get(READ, status=status)
     responses.get(READ, payload=DATA)
     with pytest.raises(CommunicationError, match="HTTP"):
@@ -177,6 +176,8 @@ async def test_bad_credentials(client, responses, status, payload):
     "payload",
     [
         {"ErrorCode": 99},
+        {"ErrorCode": True},
+        {"ErrorCode": False, "SessionId": "token"},
         {"ErrorCode": 0},
         {"ErrorCode": 0, "SessionId": ""},
         {"ErrorCode": 0, "SessionId": 123},
@@ -190,7 +191,15 @@ async def test_invalid_login_response_is_not_bad_password(client, responses, pay
 
 
 @pytest.mark.parametrize(
-    "payload", [{}, {"Groups": None}, {"Groups": [{"Thermostats": [DEVICE, DEVICE]}]}]
+    "payload",
+    [
+        {},
+        {"Groups": None},
+        {"Groups": {}},
+        {"Groups": [{"Thermostats": ""}]},
+        {"Groups": [{"Thermostats": [None]}]},
+        {"Groups": [{"Thermostats": [DEVICE, DEVICE]}]},
+    ],
 )
 async def test_invalid_read_response(client, responses, payload):
     responses.post(AUTH, payload=LOGIN)
@@ -223,7 +232,7 @@ async def test_command_rejected(client, responses, payload):
 
 
 async def test_ambiguous_command_not_replayed(client, responses):
-    responses.post(AUTH, payload=LOGIN, repeat=True)
+    responses.post(AUTH, payload=LOGIN)
     responses.post(WRITE, exception=TimeoutError())
     responses.get(READ, payload=DATA)
     with pytest.raises(CommunicationError):
@@ -239,14 +248,17 @@ async def test_ambiguous_command_not_replayed(client, responses):
 
 async def test_command_session_renewal(client, responses):
     responses.post(AUTH, payload=LOGIN, repeat=True)
+    responses.get(READ, payload=DATA)
+    await client.async_get_thermostats()
     responses.post(WRITE, status=401)
     responses.post(WRITE, payload={"Success": True})
     await client.async_set_temperature("TEST123", 25)
 
 
-async def test_rate_limit(client, responses):
-    responses.post(AUTH, payload=LOGIN, repeat=True)
-    responses.get(READ, status=429, headers={"Retry-After": "120"})
+@pytest.mark.parametrize("status", [429, 503])
+async def test_rate_limit(client, responses, status):
+    responses.post(AUTH, payload=LOGIN)
+    responses.get(READ, status=status, headers={"Retry-After": "120"})
     responses.get(READ, payload=DATA)
     with patch(
         "custom_components.schluter._vendor.schluter_wifi.monotonic", return_value=0
@@ -263,7 +275,14 @@ async def test_rate_limit(client, responses):
 
 @pytest.mark.parametrize(
     "header,expected",
-    [(None, 60), ("bad date", 60), ("nan", 60), ("-1", 1), ("12", 12)],
+    [
+        (None, 60),
+        ("bad date", 60),
+        ("1e300", 86400),
+        ("nan", 60),
+        ("-1", 1),
+        ("12", 12),
+    ],
 )
 def test_rate_delay(header, expected):
     assert SchluterClient._retry_delay(header) == expected
@@ -294,6 +313,7 @@ async def test_concurrent_reads_share_session(client, responses):
         ("Online", "true"),
         ("Heating", 1),
         ("Temperature", True),
+        ("Temperature", 10**400),
         ("Temperature", "20"),
         ("Temperature", float("nan")),
         ("MinTemp", 5000),
@@ -314,3 +334,51 @@ def test_optional_firmware_and_numeric_serial():
 async def test_invalid_setpoint(client):
     with pytest.raises(ValueError):
         await client.async_set_temperature("TEST123", float("inf"))
+
+
+async def test_partial_device_failure_recovers(client, responses):
+    responses.post(AUTH, payload=LOGIN)
+    peer = {**DEVICE, "SerialNumber": "PEER"}
+    for device in [peer, {**peer, "Temperature": None}, peer]:
+        responses.get(READ, payload={"Groups": [{"Thermostats": [DEVICE, device]}]})
+    before = await client.async_get_thermostats()
+    assert set(before) == {"TEST123", "PEER"}
+    assert await client.async_get_thermostats() == {"TEST123": before["TEST123"]}
+    assert await client.async_get_thermostats() == before
+
+
+async def test_fresh_session_command_rejected_once(client, responses):
+    responses.post(AUTH, payload=LOGIN)
+    responses.post(WRITE, status=403)
+    with pytest.raises(CommunicationError, match="renewed session"):
+        await client.async_set_temperature("TEST123", 25)
+    assert sum(map(len, responses.requests.values())) == 2
+
+
+async def test_cancellation_releases_lock(client, responses):
+    responses.post(AUTH, payload=LOGIN)
+    responses.get(READ, exception=asyncio.CancelledError())
+    responses.get(READ, payload=DATA)
+    with pytest.raises(asyncio.CancelledError):
+        await client.async_get_thermostats()
+    async with asyncio.timeout(2):
+        assert (await client.async_get_thermostats())["TEST123"].online
+
+
+async def test_two_hour_outage_and_recovery(client, responses):
+    """Poll once per minute across two proactive session renewals."""
+    responses.post(AUTH, payload=LOGIN, repeat=True)
+    responses.get(READ, payload=DATA)
+    responses.get(READ, status=503, repeat=120)
+    responses.get(READ, payload=DATA)
+    with patch(
+        "custom_components.schluter._vendor.schluter_wifi.monotonic", return_value=0
+    ) as clock:
+        before = await client.async_get_thermostats()
+        for minute in range(1, 121):
+            clock.return_value = 60 * minute
+            with pytest.raises(CommunicationError, match="503"):
+                await client.async_get_thermostats()
+        clock.return_value = 60 * 121
+        assert await client.async_get_thermostats() == before
+    assert sum(map(len, responses.requests.values())) == 122 + 3

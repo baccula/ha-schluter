@@ -50,7 +50,10 @@ jobs:
           ../.venv/bin/python -m script.hassfest --integration-path homeassistant/components/schluter
           ../.venv/bin/python -m script.hassfest --integration-path ../custom_components/schluter
       - name: Build installable archive
-        run: .venv/bin/python tools/package.py .upstream
+        run: |
+          .venv/bin/python tools/package.py .upstream
+          git diff --exit-code -- custom_components tests
+          test -z "$(git ls-files --others --exclude-standard -- custom_components tests)"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: schluter-release-candidate

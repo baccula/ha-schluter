@@ -151,7 +151,7 @@ class SchluterThermostat(CoordinatorEntity[SchluterCoordinator], ClimateEntity):
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="invalid_auth"
             ) from err
-        except SchluterError as err:
+        except (SchluterError, ValueError) as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="set_temperature_failed"
             ) from err

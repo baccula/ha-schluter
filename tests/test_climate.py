@@ -108,7 +108,7 @@ async def test_missing_or_offline_recovers(
 
 @pytest.mark.usefixtures("setup_integration")
 @pytest.mark.parametrize(
-    "error", [CommandError(), CommunicationError(), AuthenticationError()]
+    "error", [CommandError(), CommunicationError(), AuthenticationError(), ValueError()]
 )
 async def test_command_failure(
     hass: HomeAssistant, mock_client: MagicMock, error: Exception
@@ -161,3 +161,28 @@ async def test_initially_offline(
     await hass.async_block_till_done()
     assert hass.states.get("climate.bathroom").state == "unavailable"
     assert caplog.text.count("is offline or missing") == 1
+
+
+@pytest.mark.usefixtures("setup_integration")
+async def test_server_retry_delay(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Resume normal scheduling after the requested pause and identical data."""
+    mock_client.async_get_thermostats.side_effect = RateLimitError(180)
+    freezer.tick(timedelta(seconds=70))
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+    mock_client.async_get_thermostats.side_effect = None
+    freezer.tick(timedelta(seconds=160))
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+    assert mock_client.async_get_thermostats.await_count == 2
+    assert hass.states.get("climate.bathroom").state == "unavailable"
+    for delay, calls in [(30, 3), (70, 4)]:
+        freezer.tick(timedelta(seconds=delay))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done()
+        assert mock_client.async_get_thermostats.await_count == calls
+        assert hass.states.get("climate.bathroom").state == "heat"

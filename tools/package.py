@@ -26,7 +26,7 @@ def build(core: Path) -> None:
         )
     manifest = json.loads((source / "manifest.json").read_text())
     manifest.update(
-        version="0.1.0rc2",
+        version="0.1.0rc3",
         codeowners=["@baccula"],
         requirements=[],
         documentation="https://github.com/baccula/ha-schluter",
@@ -105,7 +105,11 @@ def build(core: Path) -> None:
     ) as archive:
         for path in sorted(destination.rglob("*")):
             if path.is_file() and "__pycache__" not in path.parts:
-                archive.write(path, path.relative_to(destination))
+                # Fixed timestamp and file permissions for reproducible releases.
+                info = zipfile.ZipInfo(path.relative_to(destination).as_posix())
+                info.create_system = 3
+                info.external_attr = 0o100644 << 16
+                archive.writestr(info, path.read_bytes(), zipfile.ZIP_DEFLATED)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ GUI configuration and automatic communication recovery for the existing
 Schluter DITRA-HEAT E Wi-Fi integration. Minimum Home Assistant: **2026.11.1**.
 Maintainer: [@baccula](https://github.com/baccula).
 
-**Release candidate. Home testing has confirmed automatic outage recovery,
+**Release candidate 0.1.0rc3 awaits home validation. Earlier rc1 testing confirmed automatic outage recovery,
 stable operation beyond 48 hours, temperature control, and existing automations.**
 See the [acceptance record](docs/acceptance.md#home-acceptance-update).
 Automated tests also use synthetic responses. This is not an officially awarded
@@ -32,13 +32,13 @@ This package deliberately retains the `schluter` domain to preserve existing
 entities. It replaces the built-in integration and therefore uses a **custom
 repository link**, not the public Marketplace catalog.
 
-Install the published `v0.1.0rc2` prerelease:
+Install the published `v0.1.0rc3` prerelease:
 
 1. Create a Home Assistant backup, including configuration and entity registries.
 2. Add this repository in **Settings > Marketplace** as a custom integration
    repository, then open its Marketplace page.
 3. Open the three-dot menu, choose **Install another version**, and select
-   **`v0.1.0rc2`**. Acknowledge that it replaces a built-in integration.
+   **`v0.1.0rc3`**. Acknowledge that it replaces a built-in integration.
 4. Restart Home Assistant so it loads the replacement.
 5. Follow the migration or fresh-setup instructions below.
 
@@ -47,7 +47,7 @@ Install the published `v0.1.0rc2` prerelease:
 **Include pre-releases** in the same menu makes Marketplace offer the prerelease
 by default. If a previous attempt tried to download `releases/download/main/schluter.zip`,
 choose **Refresh information** before retrying. When Marketplace selects `main`,
-it now installs the integration from the repository files. Choose `v0.1.0rc2`
+it now installs the integration from the repository files. Choose `v0.1.0rc3`
 to install the published package and record that version in Marketplace.
 
 For manual installation, extract the contents of `schluter.zip` into
@@ -97,11 +97,12 @@ scheduled polling continues. The last snapshot is retained internally; stale
 temperatures are not presented as a healthy connection. Offline or temporarily
 missing thermostats become available again when the API reports them online.
 
-Sessions are renewed proactively and after explicit rejection. Rejection of a
-newly issued session remains a retryable communication problem, rather than
-permanently stopping polling. Only rejection of the account login triggers UI
-reauthentication. The server's `Retry-After` response is honored, so recovery may
-take longer during throttling.
+Temporary errors preserve the current session. The integration renews an
+expired or rejected session once. If the service rejects the new session,
+scheduled retries continue. Only rejection of the account login triggers UI
+reauthentication. A malformed reading affects only that thermostat if other
+devices report valid data. The client honors `Retry-After` on HTTP 429 and 503
+for up to 24 hours.
 
 A failed temperature command raises a visible action error. A timeout is
 ambiguous: the thermostat may have accepted the change. The integration does

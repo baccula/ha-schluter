@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.0rc3
+
+- Preserve sessions across transient failures and limit login attempts during outages.
+- Honor maintenance delays and bound excessive retry intervals.
+- Isolate invalid thermostat readings and reject malformed login and account responses.
+- Cover cancellation, prolonged outages, scheduled recovery and request counts.
+- Make archive metadata reproducible and verify release contents against Marketplace files.
+
 ## 0.1.0rc2
 
 - Match Home Assistant's expected reauthentication input type.

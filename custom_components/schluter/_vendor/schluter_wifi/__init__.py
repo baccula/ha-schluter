@@ -12,6 +12,11 @@ import aiohttp
 
 BASE_URL = "https://ditra-heat-e-wifi.schluter.com"
 SESSION_LIFETIME = 55 * 60
+# Match the maximum delay supported by Home Assistant setup retries.
+MAX_RETRY_DELAY = 24 * 60 * 60
+# Signed hundredths of a degree on the wire.
+MIN_RAW_TEMP = -(2**31)
+MAX_RAW_TEMP = 2**31 - 1
 
 
 class SchluterError(Exception):
@@ -45,7 +50,7 @@ class _SessionRejected(CommunicationError):
 def _temperature(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, (float, int)):
         raise ValueError("Invalid temperature")
-    if not math.isfinite(value):
+    if not MIN_RAW_TEMP <= value <= MAX_RAW_TEMP:
         raise ValueError("Invalid temperature")
     # Preserve the half-degree Celsius precision of py-schluter 0.1.7.
     return round(value / 100 * 2) / 2
@@ -72,7 +77,7 @@ class Thermostat:
         if (
             not isinstance(serial, (str, int))
             or isinstance(serial, bool)
-            or not str(serial)
+            or not str(serial).strip()
         ):
             raise ValueError("Invalid serial number")
         if not isinstance(data["Room"], str):
@@ -125,7 +130,9 @@ class SchluterClient:
                 allow_redirects=False,
                 **kwargs,
             ) as response:
-                if response.status == 429:
+                if response.status == 429 or (
+                    response.status == 503 and "Retry-After" in response.headers
+                ):
                     delay = self._retry_delay(response.headers.get("Retry-After"))
                     self._retry_at = monotonic() + delay
                     raise RateLimitError(delay)
@@ -136,7 +143,7 @@ class SchluterClient:
                         f"Schluter returned HTTP {response.status}"
                     )
                 data = await response.json()
-        except aiohttp.ClientError, TimeoutError, ValueError:
+        except aiohttp.ClientError, TimeoutError, ValueError, RecursionError:
             # aiohttp exceptions can contain a URL with the session ID.
             raise CommunicationError(
                 "Unable to read a valid Schluter response"
@@ -157,8 +164,9 @@ class SchluterClient:
                     ).total_seconds()
                 except ValueError, TypeError, OverflowError:
                     return 60
+            # Bound implausible headers that could disable polling indefinitely.
             if math.isfinite(delay):
-                return max(1, delay)
+                return min(MAX_RETRY_DELAY, max(1, delay))
         return 60
 
     async def _authenticate(self) -> None:
@@ -177,12 +185,14 @@ class SchluterClient:
             raise AuthenticationError(
                 "Schluter rejected the account credentials"
             ) from None
-        if data.get("ErrorCode") in (1, 2):
+        code = data.get("ErrorCode")
+        if type(code) is int and code in (1, 2):
             raise AuthenticationError("Schluter rejected the account credentials")
         if (
-            data.get("ErrorCode") != 0
+            type(code) is not int
+            or code != 0
             or not isinstance(data.get("SessionId"), str)
-            or not data["SessionId"]
+            or not data["SessionId"].strip()
         ):
             raise CommunicationError("Schluter did not return a valid login session")
         self._session_id = data["SessionId"]
@@ -191,10 +201,12 @@ class SchluterClient:
     async def _authenticated_request(
         self, method: str, path: str, **kwargs: Any
     ) -> dict[str, Any]:
-        if self._session_id is None or monotonic() >= self._expires_at:
+        # Only a previously cached session can benefit from immediate renewal.
+        cached = self._session_id is not None and monotonic() < self._expires_at
+        if not cached:
             await self._authenticate()
         params = kwargs.pop("params", {})
-        for attempt in range(2):
+        while True:
             try:
                 data = await self._request(
                     method,
@@ -208,15 +220,12 @@ class SchluterClient:
                 return data
             except _SessionRejected:
                 self._session_id = None
-                if attempt:
+                if not cached:
                     raise CommunicationError(
                         "Schluter rejected the renewed session"
                     ) from None
+                cached = False
                 await self._authenticate()
-            except CommunicationError:
-                self._session_id = None
-                raise
-        raise AssertionError("Unreachable")
 
     async def async_get_thermostats(self) -> dict[str, Thermostat]:
         """Read all thermostats. Missing devices are absent from the result."""
@@ -224,14 +233,28 @@ class SchluterClient:
             data = await self._authenticated_request("GET", "/api/thermostats")
             try:
                 result = {}
-                for group in data["Groups"]:
-                    for item in group["Thermostats"]:
-                        thermostat = Thermostat.from_json(item)
+                invalid = False
+                groups = data["Groups"]
+                if not isinstance(groups, list):
+                    raise ValueError("Invalid groups")
+                for group in groups:
+                    items = group["Thermostats"]
+                    if not isinstance(items, list):
+                        raise ValueError("Invalid thermostat list")
+                    for item in items:
+                        try:
+                            thermostat = Thermostat.from_json(item)
+                        except KeyError, TypeError, ValueError:
+                            # HA marks an omitted thermostat unavailable. Preserve
+                            # healthy peers and retry the missing one next poll.
+                            invalid = True
+                            continue
                         if thermostat.serial_number in result:
                             raise ValueError("Duplicate thermostat")
                         result[thermostat.serial_number] = thermostat
+                if invalid and not result:
+                    raise ValueError("No valid thermostats")
             except KeyError, TypeError, ValueError:
-                self._session_id = None
                 raise CommunicationError("Invalid Schluter thermostat data") from None
             return result
 
@@ -239,8 +262,11 @@ class SchluterClient:
         self, serial_number: str, temperature: float
     ) -> None:
         """Set a permanent target; do not replay commands after a timeout."""
-        if not math.isfinite(temperature):
-            raise ValueError("Temperature must be finite")
+        if (
+            isinstance(temperature, bool)
+            or not MIN_RAW_TEMP <= temperature * 100 <= MAX_RAW_TEMP
+        ):
+            raise ValueError("Invalid temperature")
         async with self._lock:
             data = await self._authenticated_request(
                 "POST",

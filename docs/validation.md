@@ -1,5 +1,24 @@
 # Validation status
 
+## 0.1.0rc3 audit
+
+On Home Assistant 2026.11.1 and Python 3.14.10 the 30 Core integration tests
+and 109 custom package and diagnostic tests passed. Both measured builds
+achieved 100% statement and branch coverage. Targeted Ruff and hassfest checks
+passed. The intentional domain collision warning remains.
+
+The simulated startup outage with two fresh sessions rejected before recovery
+now takes six requests instead of ten. A separate test makes 120 consecutive
+HTTP 503 reads between healthy reads one minute apart, crossing two scheduled
+renewals. The client recovered with three total logins across 122 reads.
+Additional tests cover malformed peer data, cancellation, command rejection,
+and restoration of the regular polling interval after a three-minute pause.
+
+These tests use synthetic data. Live rc3 acceptance and upstream Core review
+are pending. The standalone dependency remains bundled for Marketplace.
+
+## Historical rc2 validation
+
 Release candidate **0.1.0rc2** prepared after successful home testing of rc1.
 See the [home acceptance update](acceptance.md#home-acceptance-update).
 

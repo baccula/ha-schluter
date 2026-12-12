@@ -119,7 +119,7 @@ index 07ec7daf..a7cc1833 100644
 +    """Unload the entities and the coordinator's registered polling callbacks."""
 +    await hass.config_entries.async_unload_platforms_or_raise(entry, PLATFORMS)
 diff --git a/homeassistant/components/schluter/climate.py b/homeassistant/components/schluter/climate.py
-index 7a43cc7b..5b72e46b 100644
+index 7a43cc7b..4c9d00ba 100644
 --- a/homeassistant/components/schluter/climate.py
 +++ b/homeassistant/components/schluter/climate.py
 @@ -1,156 +1,159 @@
@@ -369,7 +369,7 @@ index 7a43cc7b..5b72e46b 100644
 +            raise HomeAssistantError(
 +                translation_domain=DOMAIN, translation_key="invalid_auth"
 +            ) from err
-+        except SchluterError as err:
++        except (SchluterError, ValueError) as err:
              raise HomeAssistantError(
 -                translation_domain=DOMAIN,
 -                translation_key="set_temperature_failed",
@@ -823,10 +823,10 @@ index 00000000..5835ec57
 +    return config_entry
 diff --git a/tests/components/schluter/test_climate.py b/tests/components/schluter/test_climate.py
 new file mode 100644
-index 00000000..2f499cbe
+index 00000000..25417022
 --- /dev/null
 +++ b/tests/components/schluter/test_climate.py
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,188 @@
 +"""Test observable climate behavior and scheduled recovery without restarting."""
 +
 +from dataclasses import replace
@@ -937,7 +937,7 @@ index 00000000..2f499cbe
 +
 +@pytest.mark.usefixtures("setup_integration")
 +@pytest.mark.parametrize(
-+    "error", [CommandError(), CommunicationError(), AuthenticationError()]
++    "error", [CommandError(), CommunicationError(), AuthenticationError(), ValueError()]
 +)
 +async def test_command_failure(
 +    hass: HomeAssistant, mock_client: MagicMock, error: Exception
@@ -990,6 +990,31 @@ index 00000000..2f499cbe
 +    await hass.async_block_till_done()
 +    assert hass.states.get("climate.bathroom").state == "unavailable"
 +    assert caplog.text.count("is offline or missing") == 1
++
++
++@pytest.mark.usefixtures("setup_integration")
++async def test_server_retry_delay(
++    hass: HomeAssistant,
++    mock_client: MagicMock,
++    freezer: FrozenDateTimeFactory,
++) -> None:
++    """Resume normal scheduling after the requested pause and identical data."""
++    mock_client.async_get_thermostats.side_effect = RateLimitError(180)
++    freezer.tick(timedelta(seconds=70))
++    async_fire_time_changed(hass, dt_util.utcnow())
++    await hass.async_block_till_done()
++    mock_client.async_get_thermostats.side_effect = None
++    freezer.tick(timedelta(seconds=160))
++    async_fire_time_changed(hass, dt_util.utcnow())
++    await hass.async_block_till_done()
++    assert mock_client.async_get_thermostats.await_count == 2
++    assert hass.states.get("climate.bathroom").state == "unavailable"
++    for delay, calls in [(30, 3), (70, 4)]:
++        freezer.tick(timedelta(seconds=delay))
++        async_fire_time_changed(hass, dt_util.utcnow())
++        await hass.async_block_till_done()
++        assert mock_client.async_get_thermostats.await_count == calls
++        assert hass.states.get("climate.bathroom").state == "heat"
 diff --git a/tests/components/schluter/test_config_flow.py b/tests/components/schluter/test_config_flow.py
 new file mode 100644
 index 00000000..3f300b45
@@ -1269,10 +1294,10 @@ index 00000000..9ca96184
 +    assert hass.states.get("climate.bathroom").state == "heat"
 diff --git a/tests/components/schluter/test_recovery.py b/tests/components/schluter/test_recovery.py
 new file mode 100644
-index 00000000..a86106fb
+index 00000000..7f59393b
 --- /dev/null
 +++ b/tests/components/schluter/test_recovery.py
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,129 @@
 +"""Test recovery through the real API client and Home Assistant scheduler."""
 +
 +from datetime import timedelta
@@ -1312,10 +1337,10 @@ index 00000000..a86106fb
 +
 +
 +@pytest.mark.parametrize(
-+    "read_statuses",
++    ("read_statuses", "expected_requests"),
 +    [
-+        pytest.param([200, 503, 401, 200], id="outage-then-expired-session"),
-+        pytest.param([200, 401, 401, 200], id="renewed-session-rejected"),
++        pytest.param([200, 503, 401, 200], 6, id="outage-then-expired-session"),
++        pytest.param([200, 401, 401, 200], 7, id="renewed-session-rejected"),
 +    ],
 +)
 +async def test_network_and_session_recovery(
@@ -1324,6 +1349,7 @@ index 00000000..a86106fb
 +    aioclient_mock: AiohttpClientMocker,
 +    freezer: FrozenDateTimeFactory,
 +    read_statuses: list[int],
++    expected_requests: int,
 +) -> None:
 +    """Polling continues after an outage or rejection of a freshly renewed session."""
 +    statuses = iter(read_statuses)
@@ -1356,7 +1382,7 @@ index 00000000..a86106fb
 +    await hass.async_block_till_done()
 +    assert hass.states.get("climate.bathroom").state == "heat"
 +    assert len(hass.config_entries.async_entries("schluter")) == 1
-+    assert aioclient_mock.call_count == 7
++    assert aioclient_mock.call_count == expected_requests
 +
 +
 +async def test_startup_repeated_session_rejection_recovers(
@@ -1366,7 +1392,7 @@ index 00000000..a86106fb
 +    freezer: FrozenDateTimeFactory,
 +) -> None:
 +    """Repeated 401s after successful logins keep setup retrying until reads work."""
-+    statuses = iter([401, 401, 401, 401, 200])
++    statuses = iter([401, 401, 200])
 +
 +    async def respond(method: str, url: str, body: dict) -> AiohttpClientMockResponse:
 +        return AiohttpClientMockResponse(
@@ -1384,14 +1410,14 @@ index 00000000..a86106fb
 +    assert not await hass.config_entries.async_setup(config_entry.entry_id)
 +    assert config_entry.state is ConfigEntryState.SETUP_RETRY
 +    assert not hass.config_entries.flow.async_progress()
-+    assert aioclient_mock.call_count == 4
++    assert aioclient_mock.call_count == 2
 +
 +    freezer.tick(timedelta(minutes=5))
 +    async_fire_time_changed(hass, dt_util.utcnow())
 +    await hass.async_block_till_done(wait_background_tasks=True)
 +    assert config_entry.state is ConfigEntryState.SETUP_RETRY
 +    assert not hass.config_entries.flow.async_progress()
-+    assert aioclient_mock.call_count == 8
++    assert aioclient_mock.call_count == 4
 +
 +    freezer.tick(timedelta(minutes=5))
 +    async_fire_time_changed(hass, dt_util.utcnow())
@@ -1400,4 +1426,4 @@ index 00000000..a86106fb
 +    assert hass.states.get("climate.bathroom").state == "heat"
 +    assert not hass.config_entries.flow.async_progress()
 +    assert len(hass.config_entries.async_entries("schluter")) == 1
-+    assert aioclient_mock.call_count == 10
++    assert aioclient_mock.call_count == 6
